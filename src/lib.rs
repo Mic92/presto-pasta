@@ -112,12 +112,13 @@ pub struct Config {
     /// idle UDP/ping flow is evicted. The default of 96 uses ~24 MiB.
     pub buffers: usize,
     /// Called once per new guest flow with its destination; a `false`
-    /// return refuses the flow (the guest sees an unreachable host).
+    /// return refuses the flow: TCP and UDP get an ICMP/ICMPv6
+    /// administratively prohibited error, echo requests are dropped.
     /// `None` applies the default policy: refuse loopback destinations,
-    /// allow everything else. Unspecified destinations (`0.0.0.0`, `::`),
-    /// which a host connect turns into loopback, are refused before the
-    /// filter is asked. DNS to the gateway address is forwarded by
-    /// presto-pasta itself and bypasses this filter.
+    /// allow everything else. Unspecified destinations (`0.0.0.0`, `::`)
+    /// reach host loopback and are refused without asking the filter.
+    /// DNS to the gateway address is forwarded by presto-pasta itself
+    /// and bypasses this filter.
     pub allow_flow: Option<FlowFilter>,
     /// NAT64 /96 prefix for IPv6-only hosts (CLAT-style). When set,
     /// IPv4 destinations from the guest are embedded into this prefix

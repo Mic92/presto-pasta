@@ -12,8 +12,7 @@ use presto_pasta::{Config, FlowDst, FlowFilter, Presto, proto, tap};
 
 const L3: usize = tap::VNET_HDR_LEN + proto::ETH_LEN;
 
-/// A guest SYN from `sport` to `dst` as the tap delivers it, or with
-/// `udp` a datagram.
+/// A guest SYN from `sport` to `dst`, or with `udp` a datagram.
 fn frame(cfg: &Config, dst: SocketAddr, sport: u16, udp: bool) -> Vec<u8> {
     let (ip_proto, l4_len) = if udp {
         (proto::IPPROTO_UDP, proto::UDP_HDR_LEN + 4)
@@ -81,8 +80,17 @@ fn check(what: &str, cfg: &Config) {
     guest.send(&frame(cfg, dst, 40003, true)).expect("send");
 
     let mut answer = [0u8; 2048];
-    let answered = guest.recv(&mut answer);
-    assert!(answered.is_err(), "{what}: answered the guest");
+    // A refusal is an ICMP error; a SYN-ACK would mean the flow got
+    // through.
+    for _ in 0..4 {
+        guest.recv(&mut answer).expect("no answer");
+        let ip = &answer[L3..];
+        let ip_proto = if ip[0] >> 4 == 4 { ip[9] } else { ip[6] };
+        assert!(
+            matches!(ip_proto, proto::IPPROTO_ICMP | proto::IPPROTO_ICMPV6),
+            "{what}: answered the guest with protocol {ip_proto}"
+        );
+    }
     for listener in [&v4, &v6] {
         listener.set_nonblocking(true).expect("nonblocking");
         let accepted = listener.accept();

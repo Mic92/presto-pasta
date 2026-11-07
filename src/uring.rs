@@ -525,6 +525,9 @@ impl EventLoop {
             && (key.dst.ip() == IpAddr::V4(self.cfg.gateway4)
                 || key.dst.ip() == IpAddr::V6(self.cfg.gateway6));
         if !dns_redirect && !self.flow_allowed(&key) {
+            if kind == flow::FlowKind::Udp {
+                self.unreachable_to_guest(key, PROHIBITED, Quote::Udp);
+            }
             return None;
         }
         let sock = match kind {
@@ -928,7 +931,8 @@ impl EventLoop {
             return None;
         }
         if !self.flow_allowed(&key) {
-            return None; // no SYN-ACK; the guest times out
+            self.unreachable_to_guest(key, PROHIBITED, Quote::TcpSyn(syn.seq));
+            return None;
         }
         // The host socket connects to the (possibly NAT64-mapped)
         // target; guest-facing framing keeps using key.dst.
@@ -1708,12 +1712,15 @@ fn unreachable_codes(errno: i32) -> Option<(u8, u8)> {
         libc::ECONNREFUSED => Some((3, 4)), // port unreachable
         libc::EHOSTUNREACH => Some((1, 3)), // host / address unreachable
         libc::ENETUNREACH | libc::EAFNOSUPPORT => Some((0, 0)), // net unreachable / no route
-        // Administratively prohibited (firewall, LSM). No ICMPv4 code
-        // maps to EACCES on Linux, so IPv4 guests see EHOSTUNREACH.
-        libc::EACCES | libc::EPERM => Some((13, 1)),
+        // Firewall or LSM. No ICMPv4 code maps to EACCES on Linux, so
+        // IPv4 guests see EHOSTUNREACH.
+        libc::EACCES | libc::EPERM => Some(PROHIBITED),
         _ => None,
     }
 }
+
+/// Communication administratively prohibited (v4, v6).
+const PROHIBITED: (u8, u8) = (13, 1);
 
 /// The guest's addresses are host-width, so the only broadcast address
 /// it can name is the limited one.

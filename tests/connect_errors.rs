@@ -113,9 +113,13 @@ struct Datapath {
 
 impl Datapath {
     fn start() -> Self {
+        // The refused-port cases target loopback.
+        Self::with_policy(|_| true)
+    }
+
+    fn with_policy(allow_flow: fn(&FlowDst) -> bool) -> Self {
         let cfg = Config {
-            // The refused-port cases target loopback.
-            allow_flow: Some(Arc::new(|_: &FlowDst| true)),
+            allow_flow: Some(Arc::new(allow_flow)),
             ..Config::default()
         };
         let (guest, tap_end) = UnixDatagram::pair().expect("socketpair");
@@ -342,6 +346,19 @@ fn host_without_ipv6() {
         assert_eq!(dp.syn(dst, 40000), Answer::Rst);
         assert_eq!(dp.datagram(dst, 40001), unreachable(dst, NO_ROUTE));
     });
+}
+
+#[test]
+fn flow_refused_by_policy() {
+    let dp = Datapath::with_policy(|_| false);
+    for (sport, ip) in (40000..)
+        .step_by(2)
+        .zip([IpAddr::from(UNROUTED_V4), UNROUTED_V6.into()])
+    {
+        let dst = SocketAddr::new(ip, 443);
+        assert_eq!(dp.syn(dst, sport), unreachable(dst, PROHIBITED));
+        assert_eq!(dp.datagram(dst, sport + 1), unreachable(dst, PROHIBITED));
+    }
 }
 
 /// RFC 1122 3.2.2 and 4.2.3.10.
