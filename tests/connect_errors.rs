@@ -243,6 +243,12 @@ impl Datapath {
         self.answer(&syn)
     }
 
+    fn datagram(&self, dst: SocketAddr, sport: u16) -> Answer {
+        let datagram = self.frame(dst, sport, Some(b"ping"));
+        self.guest.send(&datagram).expect("send");
+        self.answer(&datagram)
+    }
+
     /// Nothing is pending for the guest: its next frame answers a SYN
     /// sent now.
     fn assert_quiet(&self, sport: u16) {
@@ -302,6 +308,30 @@ fn tcp_connect_error() {
     });
 }
 
+#[test]
+fn udp_connect_error() {
+    in_netns("udp_connect_error", || {
+        let dp = Datapath::start();
+        for (sport, (ip, codes)) in (40000..).zip(ROUTING_ERRORS) {
+            let dst = SocketAddr::new(ip, 53);
+            assert_eq!(dp.datagram(dst, sport), unreachable(dst, codes), "{dst}");
+        }
+
+        // A GSO frame of four segments gets one answer.
+        let dst = SocketAddr::new(PROHIBITED_V4.into(), 53);
+        let mut gso = dp.frame(dst, 40100, Some(b"ping"));
+        let vnet = tap::VnetHdr {
+            gso_type: tap::VIRTIO_NET_HDR_GSO_UDP_L4,
+            gso_size: 1,
+            ..tap::VnetHdr::default()
+        };
+        gso[..tap::VNET_HDR_LEN].copy_from_slice(&vnet.to_bytes());
+        dp.guest.send(&gso).expect("send");
+        assert_eq!(dp.answer(&gso), unreachable(dst, PROHIBITED));
+        dp.assert_quiet(40101);
+    });
+}
+
 /// An IPv6 connect then fails with EADDRNOTAVAIL.
 #[test]
 fn host_without_ipv6() {
@@ -310,6 +340,7 @@ fn host_without_ipv6() {
         let dp = Datapath::start();
         let dst = SocketAddr::new(UNROUTED_V6.into(), 443);
         assert_eq!(dp.syn(dst, 40000), Answer::Rst);
+        assert_eq!(dp.datagram(dst, 40001), unreachable(dst, NO_ROUTE));
     });
 }
 
@@ -326,7 +357,9 @@ fn multicast_and_broadcast_get_no_answer() {
             multicast.to_ipv6_mapped().into(),
         ]) {
             let dst = SocketAddr::new(ip, 443);
-            dp.guest.send(&dp.frame(dst, sport, None)).expect("send");
+            for udp in [None, Some(&b"ping"[..])] {
+                dp.guest.send(&dp.frame(dst, sport, udp)).expect("send");
+            }
             dp.assert_quiet(sport + 1);
         }
     });

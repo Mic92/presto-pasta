@@ -447,10 +447,13 @@ impl EventLoop {
         let payload =
             g.l4.start + proto::UDP_HDR_LEN..(g.l4.start + usize::from(udp.len)).min(g.l4.end);
         if let Some(seg) = g.udp_gso.map(usize::from) {
+            // One guest packet gets at most one error.
             let mut off = payload.start;
             while off < payload.end {
                 let end = (off + seg).min(payload.end);
-                self.forward(key, flow::FlowKind::Udp, off..end);
+                if !self.forward(key, flow::FlowKind::Udp, off..end) {
+                    break;
+                }
                 off = end;
             }
         } else {
@@ -490,20 +493,22 @@ impl EventLoop {
 
     /// Look up or create the flow for `key` and send the guest bytes
     /// at `payload` (a range within the tap buffer) to its socket.
+    /// Returns false if there is no flow for them.
     fn forward(
         &mut self,
         key: flow::FlowKey,
         kind: flow::FlowKind,
         payload: std::ops::Range<usize>,
-    ) {
+    ) -> bool {
         let Some(id) = self.flows.get(&key).or_else(|| self.new_flow(key, kind)) else {
-            return;
+            return false;
         };
         if let Some(f) = self.flows.get_mut(id) {
             f.last_active = Instant::now();
             let data = &self.pool.get(self.tap_buf)[payload];
             let _ = send(&f.sock, data, SendFlags::DONTWAIT); // drop on EAGAIN/unreachable
         }
+        true
     }
 
     /// Create the connected host socket for a new guest flow and arm
@@ -535,9 +540,23 @@ impl EventLoop {
                 } else {
                     std::net::Ipv6Addr::UNSPECIFIED.into()
                 };
-                let sock = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).ok()?;
-                sock.connect(target).ok()?;
-                sock
+                let sock = UdpSocket::bind(SocketAddr::new(bind_ip, 0))
+                    .and_then(|sock| sock.connect(target).map(|()| sock));
+                match sock {
+                    Ok(sock) => sock,
+                    Err(e) => {
+                        // Already bound, so EADDRNOTAVAIL is not port
+                        // exhaustion but a missing source address.
+                        let errno = match e.raw_os_error() {
+                            Some(libc::EADDRNOTAVAIL) => Some(libc::ENETUNREACH),
+                            errno => errno,
+                        };
+                        if let Some(codes) = errno.and_then(unreachable_codes) {
+                            self.unreachable_to_guest(key, codes, Quote::Udp);
+                        }
+                        return None;
+                    }
+                }
             }
             flow::FlowKind::Ping => {
                 // Requires net.ipv4.ping_group_range to cover our gid;
@@ -779,12 +798,8 @@ impl EventLoop {
     /// unreachable towards the guest, so guest sockets see e.g.
     /// ECONNREFUSED for closed ports just like on a kernel path.
     fn udp_error_to_guest(&mut self, id: usize, errno: i32) {
-        // v4 / v6 code per RFC 792 and RFC 4443.
-        let codes = match errno {
-            libc::ECONNREFUSED => (3, 4), // port unreachable
-            libc::EHOSTUNREACH => (1, 3), // host / address unreachable
-            libc::ENETUNREACH => (0, 0),  // net unreachable / no route
-            _ => return,
+        let Some(codes) = unreachable_codes(errno) else {
+            return;
         };
         let Some(f) = self.flows.get_mut(id) else {
             return;
