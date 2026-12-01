@@ -2,16 +2,11 @@
   description = "presto-pasta - user-mode NAT datapath for sandboxes";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-  inputs.treefmt-nix = {
-    url = "github:numtide/treefmt-nix";
-    inputs.nixpkgs.follows = "nixpkgs";
-  };
 
   outputs =
     {
       self,
       nixpkgs,
-      treefmt-nix,
     }:
     let
       systems = [
@@ -19,14 +14,7 @@
         "aarch64-linux"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-      treefmtFor = forAllSystems (
-        pkgs:
-        treefmt-nix.lib.evalModule pkgs {
-          projectRootFile = "flake.nix";
-          programs.nixfmt.enable = true;
-          programs.rustfmt.enable = true;
-        }
-      );
+      treefmt = forAllSystems (pkgs: import ./treefmt.nix { inherit pkgs; });
     in
     {
       packages = forAllSystems (pkgs: {
@@ -89,7 +77,7 @@
             doCheck = false;
             installPhase = "touch $out";
           });
-          formatting = treefmtFor.${pkgs.stdenv.hostPlatform.system}.config.build.check self;
+          formatting = treefmt.${pkgs.stdenv.hostPlatform.system}.check self;
         }
       );
 
@@ -114,8 +102,6 @@
         };
       });
 
-      formatter = forAllSystems (
-        pkgs: treefmtFor.${pkgs.stdenv.hostPlatform.system}.config.build.wrapper
-      );
+      formatter = treefmt;
     };
 }
