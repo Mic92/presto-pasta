@@ -73,20 +73,13 @@ const SIOCOUTQ: Opcode = libc::TIOCOUTQ as Opcode;
 type Siocoutq = Getter<SIOCOUTQ, libc::c_int>;
 
 /// Operations the datapath needs; everything else is rejected by the
-/// kernel. Restrictions can only be registered while the ring is
-/// disabled, so ops for handlers that are not implemented yet are
-/// already listed.
+/// kernel.
 const ALLOWED_OPS: &[u8] = &[
     opcode::Read::CODE,
     opcode::Recv::CODE,
-    opcode::RecvMulti::CODE,
-    opcode::Send::CODE,
-    opcode::SendZc::CODE,
-    opcode::Connect::CODE,
     opcode::PollAdd::CODE,
     opcode::Timeout::CODE,
     opcode::AsyncCancel::CODE,
-    opcode::Close::CODE,
 ];
 
 /// L4 payload of a guest frame read from the tap.
@@ -141,9 +134,8 @@ impl EventLoop {
             .iter()
             .map(|&op| Restriction::sqe_op(op))
             .collect();
-        // Registered-file and provided-buffer selection flags on sqes.
         restrictions.push(Restriction::sqe_flags_allowed(
-            (squeue::Flags::FIXED_FILE | squeue::Flags::BUFFER_SELECT).bits(),
+            squeue::Flags::FIXED_FILE.bits(),
         ));
         ring.submitter()
             .register_restrictions(&mut restrictions)
