@@ -306,6 +306,6 @@ mod tests {
         let earlier = Instant::now()
             .checked_sub(std::time::Duration::from_secs(1))
             .unwrap();
-        assert!(t.expired(earlier).is_empty());
+        assert_eq!(t.expired(earlier), [] as [usize; 0]);
     }
 }
