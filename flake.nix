@@ -23,14 +23,16 @@
           version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
-          # The netns integration tests need nested user namespaces and
-          # /dev/net/tun, which the Nix build sandbox does not provide;
-          # run them from the dev shell instead.
+          # The netns integration tests need /dev/net/tun, which the Nix
+          # build sandbox does not provide; run them from the dev shell
+          # instead.
           checkFlags = [
             "--skip=datapath"
             "--skip=flow_filter"
             "--skip=lossy_download"
           ];
+          # tests/connect_errors.rs sets up routes in its own namespace.
+          nativeCheckInputs = [ pkgs.iproute2 ];
         };
 
         # QUIC throughput tool (iperf-like, quicly based) used by the

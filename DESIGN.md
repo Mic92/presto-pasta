@@ -44,6 +44,10 @@ a built-in seccomp filter is an optional feature.
 ## Scope
 
 - outbound TCP and UDP, per-flow connected host sockets
+- a guest connection the host cannot make fails at once: ICMP/ICMPv6
+  destination unreachable for routing errors and firewall refusals,
+  otherwise an RST for TCP. A passing shortage of fds or memory gets
+  no answer, so the guest's SYN retransmit retries
 - ICMP/ICMPv6 echo via ping sockets; if `net.ipv4.ping_group_range`
   excludes the caller's gid, echo is disabled instead of failing
 - DNS forwarding: queries to the gateway address go to the host
