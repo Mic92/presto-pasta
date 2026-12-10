@@ -711,7 +711,6 @@ impl EventLoop {
         let key = f.key;
         let kind = f.kind;
         let buf_id = f.buf;
-        let (guest4, guest6) = (self.cfg.guest4, self.cfg.guest6);
         let end = buf::HEADROOM + len;
 
         // L4: prepend a UDP header, or patch the received ICMP echo
@@ -726,8 +725,7 @@ impl EventLoop {
         // ICMPv4 checksums have no pseudo-header.
         let pseudo = match (key.dst.ip(), kind) {
             (IpAddr::V4(_), flow::FlowKind::Ping) => 0,
-            (IpAddr::V4(src), _) => proto::pseudo_v4(src, guest4, ip_proto, l4_len),
-            (IpAddr::V6(src), _) => proto::pseudo_v6(src, guest6, ip_proto, l4_len),
+            (src, _) => pseudo_to_guest(&self.cfg, src, ip_proto, l4_len),
         };
         let ip_start = match key.dst.ip() {
             IpAddr::V4(_) => l4_start - proto::IPV4_HDR_LEN,
@@ -880,9 +878,9 @@ impl EventLoop {
         // ICMPv4 checksums have no pseudo-header.
         let pseudo = match key.dst.ip() {
             IpAddr::V4(_) => 0,
-            IpAddr::V6(src) => {
+            src @ IpAddr::V6(_) => {
                 let l4_len = u16::try_from(end - l4_start).unwrap_or(u16::MAX);
-                proto::pseudo_v6(src, guest6, ip_proto, l4_len)
+                pseudo_to_guest(&self.cfg, src, ip_proto, l4_len)
             }
         };
         proto::write_unreachable(&mut b[l4_start..end], icmp_type, code, pseudo);
@@ -1494,26 +1492,12 @@ impl EventLoop {
                 proto::TCP_RST | proto::TCP_ACK,
             )
         };
-        let (guest4, guest6) = (self.cfg.guest4, self.cfg.guest6);
-        let eth_start = tap::VNET_HDR_LEN;
-        let ip_start = eth_start + proto::ETH_LEN;
-        let l4_len = u16::try_from(proto::TCP_HDR_LEN).expect("header length");
-        let (l4_start, ethertype, pseudo) = match remote {
-            IpAddr::V4(src) => (
-                ip_start + proto::IPV4_HDR_LEN,
-                proto::ETHERTYPE_IPV4,
-                proto::pseudo_v4(src, guest4, proto::IPPROTO_TCP, l4_len),
-            ),
-            IpAddr::V6(src) => (
-                ip_start + proto::IPV6_HDR_LEN,
-                proto::ETHERTYPE_IPV6,
-                proto::pseudo_v6(src, guest6, proto::IPPROTO_TCP, l4_len),
-            ),
-        };
-        let hdr_end = l4_start + proto::TCP_HDR_LEN;
         let mut frame = [0u8; buf::HEADROOM];
+        let l4 = buf::HEADROOM - proto::TCP_HDR_LEN..buf::HEADROOM;
+        let l4_len = u16::try_from(l4.len()).expect("header length");
+        let pseudo = pseudo_to_guest(&self.cfg, remote, proto::IPPROTO_TCP, l4_len);
         proto::TcpHdr::write(
-            &mut frame[l4_start..hdr_end],
+            &mut frame[l4.clone()],
             (hdr.dst_port, hdr.src_port),
             seq,
             ack,
@@ -1523,35 +1507,18 @@ impl EventLoop {
             pseudo,
             false,
         );
-        match remote {
-            IpAddr::V4(src) => {
-                proto::Ipv4Hdr::write(
-                    &mut frame[ip_start..],
-                    src,
-                    guest4,
-                    proto::IPPROTO_TCP,
-                    l4_len,
-                );
-            }
-            IpAddr::V6(src) => {
-                proto::Ipv6Hdr::write(
-                    &mut frame[ip_start..],
-                    src,
-                    guest6,
-                    proto::IPPROTO_TCP,
-                    l4_len,
-                );
-            }
-        }
-        proto::EthHdr {
-            dst: self.guest_mac,
-            src: self.cfg.gateway_mac,
-            ethertype,
-        }
-        .write(&mut frame[eth_start..]);
-        frame[..eth_start].copy_from_slice(&tap::VnetHdr::default().to_bytes());
-        self.stats.tap_out(hdr_end);
-        let _ = write(self.tap.fd(), &frame[..hdr_end]);
+        let vnet = tap::VnetHdr::default();
+        let start = wrap_for_guest(
+            &self.cfg,
+            self.guest_mac,
+            &mut frame,
+            remote,
+            proto::IPPROTO_TCP,
+            l4,
+            &vnet,
+        );
+        self.stats.tap_out(frame.len() - start);
+        let _ = write(self.tap.fd(), &frame[start..]);
     }
 
     /// Abort the flow towards both sides.
@@ -1607,44 +1574,33 @@ impl EventLoop {
             return;
         };
         let key = f.key;
-        let buf_id = f.buf;
-        let guest_mac = self.guest_mac;
-        let gateway_mac = self.cfg.gateway_mac;
-        let (guest4, guest6) = (self.cfg.guest4, self.cfg.guest6);
         let csum_offload = self.tap.offloads().csum();
-        let b = self.pool.get(buf_id);
+        let b = self.pool.get(f.buf);
         let payload = &b[seg.payload.clone()];
         let payload2 = &b[seg.payload2.clone()];
 
-        let eth_start = tap::VNET_HDR_LEN;
-        let ip_start = eth_start + proto::ETH_LEN;
         let tcp_hdr_len = proto::TCP_HDR_LEN + seg.options.len();
-        let l4_len =
-            u16::try_from(tcp_hdr_len + payload.len() + payload2.len()).unwrap_or(u16::MAX);
-        let (l4_start, ethertype, mut pseudo, gso_type) = match key.dst.ip() {
-            IpAddr::V4(src) => (
-                ip_start + proto::IPV4_HDR_LEN,
-                proto::ETHERTYPE_IPV4,
-                proto::pseudo_v4(src, guest4, proto::IPPROTO_TCP, l4_len),
-                tap::VIRTIO_NET_HDR_GSO_TCPV4,
-            ),
-            IpAddr::V6(src) => (
-                ip_start + proto::IPV6_HDR_LEN,
-                proto::ETHERTYPE_IPV6,
-                proto::pseudo_v6(src, guest6, proto::IPPROTO_TCP, l4_len),
-                tap::VIRTIO_NET_HDR_GSO_TCPV6,
-            ),
+        let l4_len = tcp_hdr_len + payload.len() + payload2.len();
+        let mut hdr = [0u8; buf::HEADROOM];
+        let l4_start = hdr.len() - tcp_hdr_len;
+        let (ip_hdr_len, gso_type) = match key.dst.ip() {
+            IpAddr::V4(_) => (proto::IPV4_HDR_LEN, tap::VIRTIO_NET_HDR_GSO_TCPV4),
+            IpAddr::V6(_) => (proto::IPV6_HDR_LEN, tap::VIRTIO_NET_HDR_GSO_TCPV6),
         };
+        let eth_start = l4_start - ip_hdr_len - proto::ETH_LEN;
+        let mut pseudo = pseudo_to_guest(
+            &self.cfg,
+            key.dst.ip(),
+            proto::IPPROTO_TCP,
+            u16::try_from(l4_len).unwrap_or(u16::MAX),
+        );
         if !csum_offload {
             // The payload is not part of the header slice handed to
             // `TcpHdr::write`, so fold its sum in via the pseudo sum.
             pseudo += proto::sum2(payload, payload2);
         }
-        let hdr_end = l4_start + tcp_hdr_len;
-        let mut hdr = [0u8; buf::HEADROOM];
-
         proto::TcpHdr::write(
-            &mut hdr[l4_start..hdr_end],
+            &mut hdr[l4_start..],
             (key.dst.port(), key.guest_port),
             seg.seq,
             seg.ack,
@@ -1654,33 +1610,6 @@ impl EventLoop {
             pseudo,
             csum_offload,
         );
-        match key.dst.ip() {
-            IpAddr::V4(src) => {
-                proto::Ipv4Hdr::write(
-                    &mut hdr[ip_start..],
-                    src,
-                    guest4,
-                    proto::IPPROTO_TCP,
-                    l4_len,
-                );
-            }
-            IpAddr::V6(src) => {
-                proto::Ipv6Hdr::write(
-                    &mut hdr[ip_start..],
-                    src,
-                    guest6,
-                    proto::IPPROTO_TCP,
-                    l4_len,
-                );
-            }
-        }
-        proto::EthHdr {
-            dst: guest_mac,
-            src: gateway_mac,
-            ethertype,
-        }
-        .write(&mut hdr[eth_start..]);
-
         let vnet = tap::VnetHdr {
             flags: if csum_offload {
                 tap::VIRTIO_NET_HDR_F_NEEDS_CSUM
@@ -1688,16 +1617,25 @@ impl EventLoop {
                 0
             },
             gso_type: if seg.gso_size.is_some() { gso_type } else { 0 },
-            hdr_len: u16::try_from(hdr_end - eth_start).unwrap_or(0),
+            hdr_len: u16::try_from(hdr.len() - eth_start).unwrap_or(0),
             gso_size: seg.gso_size.unwrap_or(0),
             csum_start: u16::try_from(l4_start - eth_start).unwrap_or(0),
             csum_offset: 16, // TCP checksum field offset
         };
-        hdr[..eth_start].copy_from_slice(&vnet.to_bytes());
+        let start = wrap_for_guest(
+            &self.cfg,
+            self.guest_mac,
+            &mut hdr,
+            key.dst.ip(),
+            proto::IPPROTO_TCP,
+            l4_start..l4_start + l4_len,
+            &vnet,
+        );
 
-        self.stats.tap_out(hdr_end + payload.len() + payload2.len());
+        self.stats
+            .tap_out(hdr.len() - start + payload.len() + payload2.len());
         let iov = [
-            io::IoSlice::new(&hdr[..hdr_end]),
+            io::IoSlice::new(&hdr[start..]),
             io::IoSlice::new(payload),
             io::IoSlice::new(payload2),
         ];
@@ -1766,8 +1704,17 @@ enum Quote {
 /// ICMP header plus the quoted IPv6 and TCP headers.
 const UNREACHABLE_MAX_LEN: usize = proto::ICMP_HDR_LEN + proto::IPV6_HDR_LEN + proto::TCP_HDR_LEN;
 
+/// Checksum pseudo-header sum of an L4 message from `src` to the guest.
+fn pseudo_to_guest(cfg: &Config, src: IpAddr, ip_proto: u8, l4_len: u16) -> u32 {
+    match src {
+        IpAddr::V4(src) => proto::pseudo_v4(src, cfg.guest4, ip_proto, l4_len),
+        IpAddr::V6(src) => proto::pseudo_v6(src, cfg.guest6, ip_proto, l4_len),
+    }
+}
+
 /// Write the IP, ethernet and vnet headers in front of the L4 message
-/// at `l4` of `b`. Returns where the frame starts.
+/// at `l4` of `b`. Returns where the frame starts. `l4` may end past
+/// `b` when the payload is written to the tap from another buffer.
 fn wrap_for_guest(
     cfg: &Config,
     guest_mac: [u8; 6],
