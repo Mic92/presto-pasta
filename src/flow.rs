@@ -179,14 +179,19 @@ impl FlowTable {
         }
     }
 
-    /// Ids of flows idle since before `cutoff` and not yet closing.
-    #[must_use]
-    pub fn expired(&self, cutoff: Instant) -> Vec<usize> {
+    /// Flows that are not closing, with their ids.
+    fn live(&self) -> impl Iterator<Item = (usize, &Flow)> {
         self.flows
             .iter()
             .enumerate()
-            .filter_map(|(id, slot)| slot.as_ref().map(|f| (id, f)))
-            .filter(|(_, f)| !f.closing && f.last_active < cutoff)
+            .filter_map(|(id, slot)| Some((id, slot.as_ref().filter(|f| !f.closing)?)))
+    }
+
+    /// Ids of flows idle since before `cutoff` and not yet closing.
+    #[must_use]
+    pub fn expired(&self, cutoff: Instant) -> Vec<usize> {
+        self.live()
+            .filter(|(_, f)| f.last_active < cutoff)
             .map(|(id, _)| id)
             .collect()
     }
@@ -197,11 +202,8 @@ impl FlowTable {
     /// state.
     #[must_use]
     pub fn lru_evictable(&self) -> Option<usize> {
-        self.flows
-            .iter()
-            .enumerate()
-            .filter_map(|(id, slot)| slot.as_ref().map(|f| (id, f)))
-            .filter(|(_, f)| !f.closing && f.kind != FlowKind::Tcp)
+        self.live()
+            .filter(|(_, f)| f.kind != FlowKind::Tcp)
             .min_by_key(|(_, f)| f.last_active)
             .map(|(id, _)| id)
     }
@@ -213,19 +215,15 @@ impl FlowTable {
     /// RFC 1122).
     #[must_use]
     pub fn tcp_timer_due(&self, cutoff: Instant) -> Vec<usize> {
-        self.flows
-            .iter()
-            .enumerate()
-            .filter_map(|(id, slot)| slot.as_ref().map(|f| (id, f)))
+        self.live()
             .filter(|(_, f)| {
-                !f.closing
-                    && f.tcp.as_ref().is_some_and(|t| {
-                        t.ack_deferred
-                            || (t.last_progress < cutoff
-                                && (t.sent_unacked > 0
-                                    || t.host_fin == FinState::Sent
-                                    || (t.guest_window == 0 && t.state == TcpState::Established)))
-                    })
+                f.tcp.as_ref().is_some_and(|t| {
+                    t.ack_deferred
+                        || (t.last_progress < cutoff
+                            && (t.sent_unacked > 0
+                                || t.host_fin == FinState::Sent
+                                || (t.guest_window == 0 && t.state == TcpState::Established)))
+                })
             })
             .map(|(id, _)| id)
             .collect()
