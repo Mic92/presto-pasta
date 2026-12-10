@@ -1,10 +1,10 @@
-//! A guest connection the host cannot make is answered with an ICMP
-//! unreachable or an RST instead of silence.
+//! A guest connection the host cannot or may not make is answered with
+//! an ICMP unreachable or an RST instead of silence.
 //!
 //! The tap is faked with a unix datagram pair. Each test runs in its own
 //! network namespace, whose routes decide how the host connect fails.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use presto_pasta::{Config, FlowDst, Presto, proto, tap};
+use presto_pasta::{Config, FlowDst, FlowFilter, Presto, proto, tap};
 use rustix::thread::{UnshareFlags, unshare_unsafe};
 
 const L3: usize = tap::VNET_HDR_LEN + proto::ETH_LEN;
@@ -112,14 +112,14 @@ struct Datapath {
 }
 
 impl Datapath {
+    /// Allows every flow: the refused-port cases target loopback.
     fn start() -> Self {
-        // The refused-port cases target loopback.
-        Self::with_policy(|_| true)
+        Self::new(Some(Arc::new(|_: &FlowDst| true)))
     }
 
-    fn with_policy(allow_flow: fn(&FlowDst) -> bool) -> Self {
+    fn new(allow_flow: Option<FlowFilter>) -> Self {
         let cfg = Config {
-            allow_flow: Some(Arc::new(allow_flow)),
+            allow_flow,
             ..Config::default()
         };
         let (guest, tap_end) = UnixDatagram::pair().expect("socketpair");
@@ -350,7 +350,7 @@ fn host_without_ipv6() {
 
 #[test]
 fn flow_refused_by_policy() {
-    let dp = Datapath::with_policy(|_| false);
+    let dp = Datapath::new(Some(Arc::new(|_: &FlowDst| false)));
     for (sport, ip) in (40000..)
         .step_by(2)
         .zip([IpAddr::from(UNROUTED_V4), UNROUTED_V6.into()])
@@ -359,6 +359,39 @@ fn flow_refused_by_policy() {
         assert_eq!(dp.syn(dst, sport), unreachable(dst, PROHIBITED));
         assert_eq!(dp.datagram(dst, sport + 1), unreachable(dst, PROHIBITED));
     }
+}
+
+/// A host `connect()` to `0.0.0.0` or `::` reaches loopback, so these are
+/// refused under the default policy and under one that allows everything.
+#[test]
+fn unspecified_destination_does_not_reach_host_loopback() {
+    let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listen on 127.0.0.1");
+    let v6 = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).expect("listen on ::1");
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind 127.0.0.1");
+    let port = |l: &TcpListener| l.local_addr().expect("listener").port();
+    let syns = [
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, port(&v4))),
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, port(&v6))),
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED.to_ipv6_mapped(), port(&v4))),
+    ];
+    let udp_port = udp.local_addr().expect("socket").port();
+    let datagram = SocketAddr::from((Ipv4Addr::UNSPECIFIED, udp_port));
+
+    for dp in [Datapath::new(None), Datapath::start()] {
+        for (sport, dst) in (40000..).zip(syns) {
+            assert_eq!(dp.syn(dst, sport), unreachable(dst, PROHIBITED), "{dst}");
+        }
+        let answer = dp.datagram(datagram, 40003);
+        assert_eq!(answer, unreachable(datagram, PROHIBITED));
+    }
+    for listener in [&v4, &v6] {
+        listener.set_nonblocking(true).expect("nonblocking");
+        let accepted = listener.accept();
+        assert!(accepted.is_err(), "accepted {accepted:?}");
+    }
+    udp.set_nonblocking(true).expect("nonblocking");
+    let got = udp.recv_from(&mut [0u8; 16]);
+    assert!(got.is_err(), "127.0.0.1 got a datagram: {got:?}");
 }
 
 /// RFC 1122 3.2.2 and 4.2.3.10.
